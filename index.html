@@ -2322,9 +2322,10 @@
       renderHoldingsList();
       renderRisk();
       renderHistory();
-    } 
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
-      renderAll(); 
+      renderAll();
       if ((state.autoRefreshSec || 0) > 0) {
         autoRefreshTimer = setInterval(() => syncAllLiveQuotes(false), 60000);
       }
