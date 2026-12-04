@@ -2322,10 +2322,50 @@
       renderHoldingsList();
       renderRisk();
       renderHistory();
+    } const SHEET_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbzmnMtIIgIzU0kcOKhYy87CCWt68RRU2XKd8y46SMgxdAcmiJAXTeRM_OOX-5E7P3cMAA/exec';
+
+    async function syncFromGoogleSheet() {
+      if (!SHEET_WEB_APP_URL) return;
+      try {
+        const res = await fetch(SHEET_WEB_APP_URL);
+        const data = await res.json();
+
+        if (data.rateUsdThb) {
+          state.fxRate = Number(data.rateUsdThb) || state.fxRate;
+        }
+
+        if (Array.isArray(data.stocks) && data.stocks.length > 0 && Array.isArray(state.holdings)) {
+          const palette = ['#22c55e', '#38bdf8', '#f59e0b', '#818cf8', '#10b981'];
+          state.holdings = data.stocks.map((item, idx) => {
+            const planName = String(item.plan || '').toLowerCase().includes('retirement')
+              ? 'Retirement plan'
+              : 'High-growth plan';
+            const shares = Number(item.shares) || 0;
+            const avgCostUsd = Number(item.avgCostUsd) || 0;
+            const priceUsd = Number(item.priceUsd) || 0;
+            return {
+              ticker: String(item.ticker || '').trim(),
+              name: String(item.ticker || '').trim(),
+              plan: planName,
+              shares,
+              avgCostUsd,
+              costUsd: avgCostUsd,
+              priceUsd,
+              livePriceUsd: priceUsd,
+              color: palette[idx % palette.length]
+            };
+          });
+        }
+
+        if (typeof renderAll === 'function') renderAll();
+      } catch (err) {
+        console.error('Sync sheet failed:', err);
+      }
     }
 
     window.addEventListener('DOMContentLoaded', () => {
-      renderAll();
+      renderAll(); 
+      syncFromGoogleSheet();
       if ((state.autoRefreshSec || 0) > 0) {
         autoRefreshTimer = setInterval(() => syncAllLiveQuotes(false), 60000);
       }
