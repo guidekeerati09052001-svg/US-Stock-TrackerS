@@ -1055,148 +1055,197 @@
     // =========================================================================
     // 2. REAL-TIME / LIVE QUOTE & USD/THB FX ENGINE (WITH GRACEFUL FALLBACK)
     // =========================================================================
-    async function fetchLiveStockQuoteUsd(ticker) {
-      const sym = ticker.trim().toUpperCase();
-      if (!sym) return null;
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-      // 1. Optional Finnhub API if user provided a key
-      if (state.finnhubApiKey && state.finnhubApiKey.trim().length > 5) {
-        try {
-          const fhRes = await fetch(`https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(sym)}&token=${encodeURIComponent(state.finnhubApiKey.trim())}`);
-          if (fhRes.ok) {
-            const fhData = await fhRes.json();
-            if (typeof fhData.c === 'number' && fhData.c > 0) {
-              return { price: fhData.c, source: 'Finnhub Live' };
-            }
-          }
-        } catch (_) {}
-      }
+async function fetchLiveStockQuoteUsd(ticker) {
+  const sym = (ticker || '').trim().toUpperCase();
+  if (!sym) return null;
 
-      // 2. Public CORS-friendly quote endpoints (Stooq / Yahoo via AllOrigins proxy fallback)
-      try {
-        const stooqUrl = `https://stooq.com/q/l/?s=${encodeURIComponent(sym.toLowerCase())}.us&f=sd2t2ohlcv&h&e=csv`;
-        const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(stooqUrl)}`;
-        const res = await fetch(proxyUrl, { signal: AbortSignal.timeout(6500) });
-        if (res.ok) {
-          const csvText = await res.text();
-          const lines = csvText.trim().split('\n');
-          if (lines.length >= 2) {
-            const cols = lines[1].split(',');
-            // Columns: Symbol,Date,Time,Open,High,Low,Close,Volume
-            const closePrice = parseFloat(cols[6]);
-            if (!isNaN(closePrice) && closePrice > 0) {
-              return { price: closePrice, source: 'Live Market' };
-            }
-          }
-        }
-      } catch (_) {}
-
-      return null;
-    }
-
-    async function fetchLiveUsdThbRate() {
-      try {
-        const res = await fetch('https://open.er-api.com/v6/latest/USD', { signal: AbortSignal.timeout(5000) });
-        if (res.ok) {
-          const data = await res.json();
-          const thb = data?.rates?.THB;
-          if (typeof thb === 'number' && thb > 20 && thb < 60) {
-            return Number(thb.toFixed(2));
-          }
-        }
-      } catch (_) {}
-      return null;
-    }
-
-    async function syncAllLiveQuotes(updateModalInputsOnly = false) {
-      if (ui.isSyncingLive) return;
-      ui.isSyncingLive = true;
-
-      const iconEl = document.getElementById('liveSyncIcon');
-      const labelEl = document.getElementById('liveBadgeLabel');
-      if (iconEl) iconEl.classList.add('spinning');
-      if (labelEl) labelEl.textContent = 'Syncing...';
-
-      let updatedCount = 0;
-      const liveFx = await fetchLiveUsdThbRate();
-      if (liveFx && !updateModalInputsOnly) {
-        state.fxRate = liveFx;
-      }
-
-      for (const h of state.holdings) {
-        if (h.shares <= 0) continue;
-        const quote = await fetchLiveStockQuoteUsd(h.ticker);
-        if (quote && quote.price > 0) {
-          updatedCount++;
-          if (updateModalInputsOnly) {
-            const inp = document.querySelector(`.quick-price-input[data-price-ticker="${h.ticker}"]`);
-            if (inp) inp.value = quote.price.toFixed(2);
-          } else {
-            h.currentPriceUsd = Number(quote.price.toFixed(4));
-          }
+  // 1. หากมี Finnhub API Key ให้ดึงตรงก่อน (เร็วและตรงกว่าเมื่อเปิดตลาด)
+  if (state.finnhubApiKey && state.finnhubApiKey.trim().length > 5) {
+    try {
+      const fhUrl = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(sym)}&token=${encodeURIComponent(state.finnhubApiKey.trim())}`;
+      const fhRes = await fetchWithTimeout(fhUrl, {}, 5000);
+      if (fhRes.ok) {
+        const fhData = await fhRes.json();
+        if (typeof fhData.c === 'number' && fhData.c > 0) {
+          return { price: fhData.c, source: 'Finnhub Live' };
         }
       }
+    } catch (_) {}
+  }
 
-      const nowStr = new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      if (!updateModalInputsOnly) {
-        state.lastSyncLabel = updatedCount > 0
-          ? `Live ${nowStr} (${updatedCount}/${state.holdings.length} หุ้น)`
-          : `ออฟไลน์/กรอกเองได้ • ล่าสุด ${nowStr}`;
-        saveState();
-        renderAll();
-      }
+  // 2. ลองดึงจาก Yahoo Finance chart endpoint (แบบตรง และสำรองผ่าน proxy หากติด CORS)
+  const yahooUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1m&range=1d`;
+  const candidates = [
+    yahooUrl,
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(yahooUrl)}`,
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(`https://stooq.com/q/l/?s=${encodeURIComponent(sym.toLowerCase())}.us&f=sd2t2ohlcv&h&e=csv`)}`
+  ];
 
-      ui.isSyncingLive = false;
-      if (iconEl) iconEl.classList.remove('spinning');
-      if (labelEl) labelEl.textContent = 'Live Sync';
+  for (let i = 0; i < candidates.length; i++) {
+    try {
+      const res = await fetchWithTimeout(candidates[i], {}, 6000);
+      if (!res.ok) continue;
 
-      if (updatedCount > 0) {
-        showToast(`อัปเดตราคาสดสำเร็จ ${updatedCount} ตัว${liveFx ? ` • เรท ฿${liveFx.toFixed(2)}` : ''}`);
+      if (i < 2) {
+        const data = await res.json();
+        const price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+        if (typeof price === 'number' && !Number.isNaN(price) && price > 0) {
+          return { price, source: 'Yahoo Live' };
+        }
       } else {
-        showToast('ไม่พบสัญญาณ API สาธารณะในเครือข่ายนี้ — คุณสามารถกรอกราคาเองได้ทันทีครับ');
-      }
-    }
-
-    async function fetchSingleTickerPriceForForm() {
-      const ticker = document.getElementById('tradeTickerInput').value.trim().toUpperCase();
-      if (!ticker) {
-        showToast('กรุณากรอกชื่อหุ้น (Ticker) ก่อนครับ');
-        return;
-      }
-      showToast(`กำลังดึงราคาสดของ ${ticker}...`);
-      const quote = await fetchLiveStockQuoteUsd(ticker);
-      if (quote && quote.price > 0) {
-        document.getElementById('tradeMarketPriceInput').value = quote.price.toFixed(2);
-        if (!document.getElementById('tradePriceInput').value) {
-          document.getElementById('tradePriceInput').value = quote.price.toFixed(2);
+        const csvText = await res.text();
+        const lines = csvText.trim().split(/\r?\n/);
+        if (lines.length >= 2) {
+          const cols = lines[1].split(',');
+          const closePrice = parseFloat(cols[6]);
+          if (!Number.isNaN(closePrice) && closePrice > 0) {
+            return { price: closePrice, source: 'Stooq' };
+          }
         }
-        showToast(`${ticker} ราคาตลาดล่าสุด $${quote.price.toFixed(2)}`);
+      }
+    } catch (_) {}
+  }
+
+  return null;
+}
+
+async function fetchLiveUsdThbRate() {
+  const fxEndpoints = [
+    'https://open.er-api.com/v6/latest/USD',
+    'https://api.frankfurter.app/latest?from=USD&to=THB'
+  ];
+
+  for (const url of fxEndpoints) {
+    try {
+      const res = await fetchWithTimeout(url, {}, 5000);
+      if (!res.ok) continue;
+      const data = await res.json();
+      const thb = data?.rates?.THB;
+      if (typeof thb === 'number' && thb > 20 && thb < 60) {
+        return Number(thb.toFixed(2));
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function syncAllLiveQuotes(updateModalInputsOnly = false) {
+  if (ui.isSyncingLive) return;
+  ui.isSyncingLive = true;
+
+  const iconEl = document.getElementById('liveSyncIcon') || document.querySelector('#liveSyncBadgeBtn svg');
+  const labelEl = document.getElementById('liveBadgeLabel') || document.getElementById('liveBadge Label');
+  if (iconEl) iconEl.classList.add('spinning');
+  if (labelEl) labelEl.textContent = 'Syncing...';
+
+  try {
+    const activeHoldings = state.holdings.filter(h => h.shares > 0);
+    const [liveFx, quoteSettled] = await Promise.all([
+      fetchLiveUsdThbRate(),
+      Promise.allSettled(activeHoldings.map(h => fetchLiveStockQuoteUsd(h.ticker)))
+    ]);
+
+    if (liveFx && !updateModalInputsOnly) {
+      state.fxRate = liveFx;
+    }
+
+    let updatedCount = 0;
+    quoteSettled.forEach((resItem, idx) => {
+      const h = activeHoldings[idx];
+      if (!h || resItem.status !== 'fulfilled' || !resItem.value || !(resItem.value.price > 0)) return;
+      const freshPrice = resItem.value.price;
+      updatedCount++;
+
+      if (updateModalInputsOnly) {
+        const inp = document.querySelector(`.quick-price-input[data-price-ticker="${h.ticker}"]`);
+        if (inp) inp.value = freshPrice.toFixed(2);
       } else {
-        showToast(`ดึงราคา ${ticker} อัตโนมัติไม่ได้ — กรอกราคาในช่องเองได้เลย`);
+        h.currentPriceUsd = Number(freshPrice.toFixed(4));
       }
+    });
+
+    const nowStr = new Date().toLocaleTimeString('th-TH', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+
+    if (!updateModalInputsOnly) {
+      state.lastSyncLabel = updatedCount > 0
+        ? `Live ${nowStr} (${updatedCount}/${activeHoldings.length} หุ้น)`
+        : `ใช้ราคาล่าสุด/กรอกเองได้ • ล่าสุด ${nowStr}`;
     }
 
-    function toggleAutoRefresh(enabled) {
-      if (autoRefreshTimer) {
-        clearInterval(autoRefreshTimer);
-        autoRefreshTimer = null;
-      }
-      state.autoRefreshSec = enabled ? 60 : 0;
-      if (enabled) {
-        autoRefreshTimer = setInterval(() => syncAllLiveQuotes(false), 60000);
-        showToast('เปิด Auto-Refresh ทุก 60 วินาทีแล้ว');
-      } else {
-        showToast('ปิด Auto-Refresh แล้ว');
-      }
-      saveState();
-    }
+    saveState();
+    renderAll();
 
-    function updateFinnhubKey(val) {
-      state.finnhubApiKey = val.trim();
-      saveState();
-      showToast('บันทึก Finnhub API Key แล้ว');
+    if (updatedCount > 0) {
+      showToast(`อัปเดตราคาสดสำเร็จ ${updatedCount}/${activeHoldings.length} ตัว${liveFx ? ` • เรท ฿${liveFx.toFixed(2)}` : ''}`);
+    } else {
+      showToast('ดึงราคาสดอัตโนมัติไม่ได้ในตอนนี้ — คุณยังกรอกราคาเองได้ทันทีครับ');
     }
+  } finally {
+    ui.isSyncingLive = false;
+    if (iconEl) iconEl.classList.remove('spinning');
+    if (labelEl) labelEl.textContent = 'Live Sync';
+  }
+}
 
+async function fetchSingleTickerPriceForForm() {
+  const inputEl = document.getElementById('tradeTickerInput');
+  const ticker = (inputEl?.value || '').trim().toUpperCase();
+  if (!ticker) {
+    showToast('กรุณากรอกชื่อหุ้น (Ticker) ก่อนครับ');
+    return;
+  }
+
+  showToast(`กำลังดึงราคาสดของ ${ticker}...`);
+  const quote = await fetchLiveStockQuoteUsd(ticker);
+  if (quote && quote.price > 0) {
+    const mktEl = document.getElementById('tradeMarketPriceInput');
+    const costEl = document.getElementById('tradePriceInput');
+    if (mktEl) mktEl.value = quote.price.toFixed(2);
+    if (costEl && !costEl.value) costEl.value = quote.price.toFixed(2);
+    showToast(`${ticker} ราคาตลาดล่าสุด $${quote.price.toFixed(2)}`);
+  } else {
+    showToast(`ดึงราคา ${ticker} อัตโนมัติไม่ได้ — กรอกราคาในช่องเองได้เลยครับ`);
+  }
+}
+
+function toggleAutoRefresh(enabled) {
+  if (autoRefreshTimer) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+  state.autoRefreshSec = enabled ? 60 : 0;
+  if (enabled) {
+    syncAllLiveQuotes(false);
+    autoRefreshTimer = setInterval(() => {
+      if (!document.hidden) syncAllLiveQuotes(false);
+    }, 60000);
+    showToast('เปิด Auto-Refresh ทุก 60 วินาทีแล้ว');
+  } else {
+    showToast('ปิด Auto-Refresh แล้ว');
+  }
+  saveState();
+}
+
+function updateFinnhubKey(val) {
+  state.finnhubApiKey = (val || '').trim();
+  saveState();
+  showToast('บันทึก Finnhub API Key แล้ว');
+}
     // =========================================================================
     // 3. CORE FINANCIAL CALCULATION ENGINE
     // =========================================================================
